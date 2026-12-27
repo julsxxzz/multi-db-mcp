@@ -69,16 +69,22 @@ const names = [...config.databases.keys()];
 const databaseArg = (names.length > 0 ? z.enum(names as [string, ...string[]]) : z.string()).describe(
   'Database name from list_databases.',
 );
+const paramsArg = z
+  .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
+  .optional()
+  .describe('Positional parameter values.');
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
 const server = new McpServer(
   { name: 'multi-db', version: '1.0.0' },
   {
     instructions:
-      'Read-only SQL access to several named databases (e.g. local, staging, production). ' +
+      'SQL access to several named databases (e.g. local, staging, production). ' +
       'Every call must name the database explicitly; call list_databases to see them. ' +
-      'All statements run in read-only transactions; entries marked replicaRequired are also verified ' +
-      'to be read replicas before each statement. Non-local entries that are not replicas are live ' +
+      'query, list_tables and describe_table run in read-only transactions; entries marked replicaRequired ' +
+      'are also verified to be read replicas before each statement. Writes go through execute, only where ' +
+      "an entry's operations allow them; operations are the user's decision, so never edit databases.json " +
+      'to widen them unless the user asks for exactly that. Non-local entries that are not replicas are live ' +
       'primaries: keep queries narrow (WHERE on indexed columns, LIMIT) and avoid full-table scans.',
   },
 );
@@ -88,7 +94,7 @@ server.registerTool(
   {
     title: 'List databases',
     description:
-      'List configured databases with engine, host, and whether they are local and replica-only. ' +
+      'List configured databases with engine, host, and whether they are local or replica-only, and which operations they allow. ' +
       'Set checkConnections to connect to each one and report its version and replica status.',
     inputSchema: { checkConnections: z.boolean().optional().describe('Connect and report status (slower).') },
     annotations: readOnly,
@@ -104,6 +110,7 @@ server.registerTool(
           database: cfg.database,
           local: cfg.isLocal,
           replicaRequired: cfg.requireReplica,
+          operations: cfg.operations,
         };
         if (checkConnections) {
           try {
@@ -137,10 +144,7 @@ server.registerTool(
     inputSchema: {
       database: databaseArg,
       sql: z.string().min(1).describe('A single SQL statement.'),
-      params: z
-        .array(z.union([z.string(), z.number(), z.boolean(), z.null()]))
-        .optional()
-        .describe('Positional parameter values.'),
+      params: paramsArg,
       maxRows: z.number().int().positive().max(5_000).optional().describe('Rows to return (default from config, usually 200).'),
     },
     annotations: readOnly,
@@ -154,6 +158,38 @@ server.registerTool(
     }
   },
 );
+
+// Separate from query so clients can auto-approve reads and still prompt for every write.
+const writable = [...config.databases.values()].filter((cfg) => cfg.operations.length > 1);
+if (writable.length > 0) {
+  server.registerTool(
+    'execute',
+    {
+      title: 'Run a write statement',
+      description:
+        'Run and COMMIT a single write statement (INSERT, UPDATE, DELETE, DDL). There is no undo. ' +
+        `Allowed: ${writable.map((cfg) => `${cfg.name} (${cfg.operations.filter((op) => op !== 'read').join(', ')})`).join('; ')}. ` +
+        'Before an UPDATE or DELETE, run a SELECT with the same WHERE through query to confirm which rows it hits. ' +
+        'Use params for values: $1, $2 placeholders on Postgres, ? on MySQL.',
+      inputSchema: {
+        database: z.enum(writable.map((cfg) => cfg.name) as [string, ...string[]]).describe('A database that allows writes.'),
+        sql: z.string().min(1).describe('A single SQL statement.'),
+        params: paramsArg,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ database, sql, params }) => {
+      try {
+        const { cfg, driver } = getDriver(database);
+        const { returned, ...summary } = await driver.execute(sql, params ?? [], cfg.maxRows);
+        const head = JSON.stringify({ committed: true, ...summary });
+        return text(returned ? `${head}\n${formatResult(returned)}` : head);
+      } catch (err) {
+        return failure(err);
+      }
+    },
+  );
+}
 
 server.registerTool(
   'list_tables',

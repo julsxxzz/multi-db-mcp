@@ -63,8 +63,8 @@ const { loadConfig } = await import(pathToFileURL(join(root, 'dist', 'config.js'
 const config = loadConfig(configPath);
 console.log(`\nDatabases in ${configPath}:`);
 for (const db of config.databases.values()) {
-  const kind = db.requireReplica ? 'replica only' : db.isLocal ? 'local' : 'remote, read-only';
-  console.log(`  ✔ ${db.name.padEnd(16)} ${db.engine.padEnd(8)} ${db.host}${db.port ? `:${db.port}` : ''}  (${kind})`);
+  const kind = db.requireReplica ? 'replica only' : db.isLocal ? 'local' : 'remote';
+  console.log(`  ✔ ${db.name.padEnd(16)} ${db.engine.padEnd(8)} ${db.host}${db.port ? `:${db.port}` : ''}  (${kind}; ${db.operations.join(', ')})`);
 }
 for (const b of config.broken) console.log(`  ✖ ${b.name.padEnd(16)} ${b.error}`);
 

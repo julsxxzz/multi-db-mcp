@@ -1,7 +1,7 @@
 import mysql from 'mysql2/promise';
 import type { DatabaseConfig } from '../config.js';
-import { assertReadOnlyStatement, NotReplicaError } from '../safety.js';
-import { type Driver, type QueryResult, type ServerStatus, toResult } from './types.js';
+import { assertOperationsAllowed, assertReadOnlyStatement, NotReplicaError } from '../safety.js';
+import { type Driver, type ExecuteResult, type QueryResult, type ServerStatus, toResult } from './types.js';
 
 const META_MAX_ROWS = 5_000;
 const READ_ONLY_VARS = ['read_only', 'super_read_only', 'innodb_read_only'];
@@ -95,6 +95,48 @@ export class MysqlDriver implements Driver {
     }
   }
 
+  /**
+   * Run `fn` in a transaction that is committed if it succeeds. Only execute() may use this.
+   * Note that MySQL commits DDL implicitly, so a DDL statement can't be rolled back.
+   */
+  private async withWriteSession<T>(fn: (conn: mysql.PoolConnection) => Promise<T>): Promise<T> {
+    const conn = await this.pool.getConnection();
+    let broken = false;
+    try {
+      // withSession() sets READ ONLY again before the next read on this connection.
+      await conn.query('SET SESSION TRANSACTION READ WRITE');
+      // Don't wait on other sessions' locks for longer than the timeout (the defaults are 50s and 1 year).
+      const seconds = Math.max(1, Math.ceil(this.cfg.timeoutMs / 1000));
+      await conn.query(`SET SESSION innodb_lock_wait_timeout = ${seconds}, lock_wait_timeout = ${seconds}`);
+      // The statement was classified, and params are escaped, assuming backslash escapes; make sure the server agrees.
+      await conn.query("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
+      await conn.query('START TRANSACTION READ WRITE');
+      const result = await fn(conn);
+      await conn.query('COMMIT');
+      return result;
+    } catch (err) {
+      // max_execution_time only covers SELECT, so a write that timed out is still running: stop it.
+      if ((err as NodeJS.ErrnoException).code === 'PROTOCOL_SEQUENCE_TIMEOUT') await this.killQuery(conn.threadId);
+      try {
+        await conn.query('ROLLBACK');
+      } catch {
+        broken = true;
+      }
+      throw err;
+    } finally {
+      if (broken) conn.destroy();
+      else conn.release();
+    }
+  }
+
+  private async killQuery(threadId: number): Promise<void> {
+    try {
+      await this.pool.query(`KILL QUERY ${Math.trunc(threadId)}`);
+    } catch (err) {
+      console.error(`[${this.cfg.name}] could not stop timed-out statement: ${(err as Error).message}`);
+    }
+  }
+
   status(): Promise<ServerStatus> {
     return this.withSession((c) => this.readStatus(c), false);
   }
@@ -110,8 +152,23 @@ export class MysqlDriver implements Driver {
   }
 
   query(sql: string, params: unknown[], maxRows: number): Promise<QueryResult> {
-    assertReadOnlyStatement(sql);
+    assertReadOnlyStatement(sql, 'mysql');
     return this.withSession((c) => this.run(c, sql, params, maxRows));
+  }
+
+  execute(sql: string, params: unknown[], maxRows: number): Promise<ExecuteResult> {
+    assertOperationsAllowed(sql, this.cfg);
+    return this.withWriteSession(async (c) => {
+      const [res, fields] = await c.query<mysql.ResultSetHeader | mysql.RowDataPacket[][]>({
+        sql,
+        values: params,
+        rowsAsArray: true,
+        timeout: this.cfg.timeoutMs,
+      });
+      // MariaDB supports RETURNING, which yields rows instead of a result header.
+      if (Array.isArray(res)) return { affectedRows: null, returned: toResult(fields.map((f) => f.name), res, maxRows) };
+      return { affectedRows: res.affectedRows, insertId: res.insertId ? String(res.insertId) : undefined };
+    });
   }
 
   listTables(schema?: string): Promise<QueryResult> {

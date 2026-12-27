@@ -1,6 +1,7 @@
 # multi-db-mcp
 
-MCP server giving Claude read-only SQL access to several named MySQL/Postgres databases.
+MCP server giving Claude SQL access to several named MySQL/Postgres databases, read-only unless an entry's
+`operations` allow more.
 Source is in `src/` (TypeScript, built to `dist/`); `README.md` has the safety model and config reference.
 
 ## Setting it up for the user
@@ -11,13 +12,17 @@ When the user asks to set up, install or configure this server, follow these ste
 
 2. **Collect the databases.** Ask the user for each database they want: a short name (e.g. `local`,
    `staging`, `hotfix`, `production`), the engine (`mysql` or `postgres`), host, port, database name
-   and username, and whether it must only ever reach a read replica. If the user points you to
+   and username, whether it must only ever reach a read replica, and which operations to allow
+   (`read`, `insert`, `update`, `delete`, `ddl`). If the user points you to
    their application's datasource config, you can read hosts, ports and database names from it.
    **Never ask the user to paste passwords into the chat, and never read or print them.**
 
 3. **Write `databases.json`** in the repo root, based on `databases.example.json`:
    - Passwords are always `"${NAME_DB_PASSWORD}"` env references, never literal values.
    - Set `"requireReplica": true` on entries that must only reach a replica (typically production).
+   - Set `"operations"` only to what the user explicitly chose for that database. If they didn't say,
+     leave it out (read-only). Warn them that `ddl` includes `DROP` and `TRUNCATE`. It can't be combined
+     with `requireReplica`.
    - Use `"ssl": true` for remote hosts unless the user says otherwise. For AWS RDS / Aurora
      certificate errors, the user needs to download Amazon's `global-bundle.pem`, save it as
      `certs/rds-global-bundle.pem`, and use `"ssl": { "caFile": "certs/rds-global-bundle.pem" }`.
@@ -32,8 +37,8 @@ When the user asks to set up, install or configure this server, follow these ste
      have them run the `claude mcp add` command from the README.
 
 5. **Ask the user to fill in `.env`.** Tell them the file's path and the variable names setup
-   listed, and wait for them to confirm. Recommend a read-only database user
-   (`GRANT SELECT, SHOW VIEW ON <db>.* TO ...`), especially for primaries.
+   listed, and wait for them to confirm. Recommend a database user whose grants match the entry's
+   operations (`GRANT SELECT, SHOW VIEW ON <db>.* TO ...` for read-only), especially for primaries.
 
 6. **Run `npm run check`.** It connects to every database the same way Claude will. For each `✖`:
    - *connection failed / timeout*: VPN, firewall or wrong host/port.
@@ -55,5 +60,8 @@ To update an existing install later: `git pull`, then `npm install` and `npm run
 - `npm test`: safety unit tests (`src/safety.test.ts`)
 - `npm run check`: end-to-end check against the configured databases
 - Logs go to stderr only; stdout is the MCP protocol stream.
-- Every statement must go through a driver's `withSession` (read-only transaction, always rolled
-  back, plus the replica check when `requireReplica` is set). Don't add a code path that skips it.
+- Every read must go through a driver's `withSession` (read-only transaction, always rolled back, plus
+  the replica check when `requireReplica` is set). Every write must go through `execute`, which calls
+  `assertOperationsAllowed` before `withWriteSession`. Don't add a code path that skips these.
+- When changing the classifier in `src/safety.ts`, check against real servers what they accept, not just
+  the docs, and add a case to `src/safety.test.ts`.

@@ -1,7 +1,7 @@
 import pg from 'pg';
 import type { DatabaseConfig } from '../config.js';
-import { assertReadOnlyStatement, NotReplicaError } from '../safety.js';
-import { type Driver, type QueryResult, type ServerStatus, toResult } from './types.js';
+import { assertOperationsAllowed, assertReadOnlyStatement, NotReplicaError } from '../safety.js';
+import { type Driver, type ExecuteResult, type QueryResult, type ServerStatus, toResult } from './types.js';
 
 const META_MAX_ROWS = 5_000;
 
@@ -62,19 +62,59 @@ export class PostgresDriver implements Driver {
     }
   }
 
+  /** Run `fn` in a transaction that is committed if it succeeds. Only execute() may use this. */
+  private async withWriteSession<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    let broken = false;
+    try {
+      await client.query('BEGIN READ WRITE');
+      await client.query(`SET LOCAL statement_timeout = ${Math.trunc(this.cfg.timeoutMs)}`);
+      // The statement was classified assuming standard string quoting; make sure the server agrees.
+      await client.query('SET LOCAL standard_conforming_strings = on');
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        broken = true;
+      }
+      throw err;
+    } finally {
+      client.release(broken);
+    }
+  }
+
   status(): Promise<ServerStatus> {
     return this.withSession((c) => this.readStatus(c), false);
   }
 
-  private async run(client: pg.PoolClient, sql: string, params: unknown[], maxRows: number): Promise<QueryResult> {
+  private send(client: pg.PoolClient, sql: string, params: unknown[]): Promise<pg.QueryArrayResult> {
     // Extended protocol rejects multi-statement strings, so "SELECT 1; COMMIT; DROP ..." can't escape the transaction.
-    const res = await client.query({ text: sql, values: params, rowMode: 'array', queryMode: 'extended' } as pg.QueryArrayConfig);
+    return client.query({ text: sql, values: params, rowMode: 'array', queryMode: 'extended' } as pg.QueryArrayConfig);
+  }
+
+  private async run(client: pg.PoolClient, sql: string, params: unknown[], maxRows: number): Promise<QueryResult> {
+    const res = await this.send(client, sql, params);
     return toResult(res.fields?.map((f) => f.name) ?? [], res.rows ?? [], maxRows);
   }
 
   query(sql: string, params: unknown[], maxRows: number): Promise<QueryResult> {
-    assertReadOnlyStatement(sql);
+    assertReadOnlyStatement(sql, 'postgres');
     return this.withSession((c) => this.run(c, sql, params, maxRows));
+  }
+
+  execute(sql: string, params: unknown[], maxRows: number): Promise<ExecuteResult> {
+    assertOperationsAllowed(sql, this.cfg);
+    return this.withWriteSession(async (c) => {
+      const res = await this.send(c, sql, params);
+      return {
+        // For WITH ... SELECT, rowCount is the number of rows selected, not changed.
+        affectedRows: res.command === 'SELECT' ? null : res.rowCount,
+        returned: res.fields?.length ? toResult(res.fields.map((f) => f.name), res.rows, maxRows) : undefined,
+      };
+    });
   }
 
   listTables(schema?: string): Promise<QueryResult> {

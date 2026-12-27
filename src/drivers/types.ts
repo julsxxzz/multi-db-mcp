@@ -6,6 +6,15 @@ export interface QueryResult {
   truncated: boolean;
 }
 
+export interface ExecuteResult {
+  /** Rows changed (matched, on MySQL); null when the server doesn't report it. */
+  affectedRows: number | null;
+  /** First generated AUTO_INCREMENT id (MySQL only). */
+  insertId?: string;
+  /** Rows from a RETURNING clause, if any. */
+  returned?: QueryResult;
+}
+
 export interface ServerStatus {
   /** Whether the server reports itself as a replica / read-only. */
   isReplica: boolean;
@@ -19,6 +28,8 @@ export interface Driver {
   status(): Promise<ServerStatus>;
   /** Run a single read-only statement with all safety checks applied. */
   query(sql: string, params: unknown[], maxRows: number): Promise<QueryResult>;
+  /** Run and commit a single write statement, if the entry's `operations` allow it. */
+  execute(sql: string, params: unknown[], maxRows: number): Promise<ExecuteResult>;
   listTables(schema?: string): Promise<QueryResult>;
   describeTable(table: string, schema?: string): Promise<{ columns: QueryResult; indexes: QueryResult }>;
   close(): Promise<void>;

@@ -1,23 +1,47 @@
 # multi-db-mcp
 
-An MCP server for read-only SQL against several named databases (local, staging, production, …)
-from one place. It supports MySQL (including MariaDB and Aurora) and Postgres.
+An MCP server for running SQL against several named databases (local, staging, production, …)
+from one place, read-only unless you allow more. It supports MySQL (including MariaDB and Aurora) and Postgres.
 
 ## Safety model
 
-Every database, local or remote, is **read-only**. Remote primaries (e.g. staging, hotfix) are
-allowed; add `"requireReplica": true` to entries that must only ever reach a replica (e.g. production).
+Every database is **read-only unless you say otherwise**. `operations` sets what Claude may do in each one:
+
+```jsonc
+"local":      { ..., "operations": ["read", "insert", "update", "delete", "ddl"] },
+"staging":    { ..., "operations": ["read", "insert", "update"] },
+"production": { ..., "requireReplica": true }   // no operations: read-only
+```
+
+| Operation | Allows |
+| --- | --- |
+| `read` | `SELECT`, `SHOW`, `EXPLAIN`, … Always allowed, whether listed or not. |
+| `insert`, `update`, `delete` | That kind of statement. A statement that does several needs all of them: an upsert needs `insert` + `update`, MySQL `REPLACE` needs `insert` + `delete`, Postgres `MERGE` needs all three. |
+| `ddl` | `CREATE` / `ALTER` / `DROP` of tables, indexes, views, sequences and types, plus `TRUNCATE`. **It can destroy data even without `delete`.** |
+
+Users, grants, databases, functions, triggers, `CALL` and `SET` are never allowed.
+
+**Reads** (`query`, `list_tables`, `describe_table`)
 
 | Rule | How it's enforced |
 | --- | --- |
-| Nothing writes | Every statement runs in `BEGIN READ ONLY` / `START TRANSACTION READ ONLY`, which is always rolled back. MySQL sessions are also set to `SESSION TRANSACTION READ ONLY`, which blocks DDL. Postgres uses the extended protocol, and MySQL runs with `multipleStatements: false`, so a `SELECT 1; DROP …` batch is refused. A keyword allowlist (SELECT/WITH/SHOW/EXPLAIN/DESCRIBE/VALUES/TABLE) adds a quick first check. |
+| Nothing writes | Every statement runs in `BEGIN READ ONLY` / `START TRANSACTION READ ONLY`, which is always rolled back, even on databases that allow writes. MySQL sessions are also set to `SESSION TRANSACTION READ ONLY`, which blocks DDL. Batches like `SELECT 1; DROP …` are refused. |
 | No row locks | Locking reads (`FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`) are refused. MySQL allows them in read-only transactions, and on a primary they would block real writes. |
-| Bounded cost | Each entry has a server-side statement timeout (`timeoutMs`), and results are capped at `maxRows`. On primaries, consider a lower `timeoutMs` so a heavy query can't load the server for long. |
-| Optional: replica only | With `"requireReplica": true`, the server checks before **every** statement, on the same connection and inside the same transaction, for `pg_is_in_recovery() = true` (Postgres) or `read_only` / `super_read_only` / `innodb_read_only = ON` (MySQL). If the check fails, the statement is refused. Because it runs every time, a failover that promotes the replica to primary is caught right away. |
+| Bounded cost | Each entry has a statement timeout (`timeoutMs`), and results are capped at `maxRows`. On primaries, consider a lower `timeoutMs`. |
+| Optional: replica only | With `"requireReplica": true`, the server checks before **every** statement, inside the same transaction, for `pg_is_in_recovery() = true` (Postgres) or `read_only` / `super_read_only` / `innodb_read_only = ON` (MySQL). A failover that promotes the replica to primary is caught right away. It can't be combined with write operations. |
 
-Even so, give each entry a database user that only has read access (e.g. `GRANT SELECT, SHOW VIEW`).
-This matters most for entries that point at primaries, where the database user's grants are the
-only protection outside this server.
+**Writes** (`execute`)
+
+- It's a separate tool, so you can let Claude run `query` freely and still be asked before every write.
+  If no database allows writes, the tool doesn't exist.
+- Each call runs one statement in a transaction and **commits** it. Errors and timeouts roll it back,
+  except MySQL DDL, which MySQL commits on its own.
+- Permission is decided from the SQL text. It can't see what a trigger or a stored function called by
+  the statement does.
+
+So match each entry's database user to its operations: `GRANT SELECT, SHOW VIEW` for read-only entries,
+plus `INSERT`, `UPDATE` and so on only where you allow them. For writes, those grants are the real boundary;
+`operations` is a guardrail on top.
 
 ## Setup
 
@@ -71,6 +95,7 @@ If an entry is broken (for example, a variable is missing), that entry is skippe
       "description": "shown to the model",
       "ssl": true | { "rejectUnauthorized": true, "caFile": "certs/rds-global-bundle.pem" },
       "requireReplica": true,      // optional: refuse unless the server is a read replica
+      "operations": ["read", "insert", "update", "delete", "ddl"],  // optional: default is read only
       "maxRows": 200, "timeoutMs": 15000
     }
   }
@@ -144,6 +169,7 @@ If Claude doesn't have the tools:
 
 - `list_databases`: lists the configured entries. Pass `checkConnections: true` to also get each one's version and replica status.
 - `query`: runs one read statement against a named database, with optional positional `params` and `maxRows`.
+- `execute`: runs and commits one write statement, on databases whose `operations` allow it.
 - `list_tables`: lists tables and views with approximate row counts.
 - `describe_table`: shows a table's columns and indexes.
 

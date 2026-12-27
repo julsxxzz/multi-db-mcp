@@ -59,9 +59,9 @@ for (const db of databases) {
     console.log(`✖ ${label}\n    connected, but SELECT 1 failed: ${q.text}`);
     continue;
   }
-  const role = s.isReplica ? 'replica' : db.local ? 'local, read-only' : 'primary, read-only';
+  const role = s.isReplica ? 'replica' : db.local ? 'local' : 'primary';
   const version = s.version.length > 60 ? `${s.version.slice(0, 57)}...` : s.version;
-  console.log(`✔ ${label}\n    ${role} · ${version}`);
+  console.log(`✔ ${label}\n    ${role} · allows ${db.operations.join(', ')} · ${version}`);
 }
 for (const m of misconfigured) {
   problems++;

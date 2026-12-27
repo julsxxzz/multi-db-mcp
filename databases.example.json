@@ -7,6 +7,7 @@
     "local": {
       "engine": "mysql",
       "description": "My localhost dev database",
+      "operations": ["read", "insert", "update", "delete", "ddl"],
       "host": "localhost",
       "port": 3306,
       "user": "root",
@@ -15,9 +16,10 @@
     },
     "staging": {
       "engine": "mysql",
-      "description": "Staging primary (read-only access)",
+      "description": "Staging primary",
+      "operations": ["read", "insert", "update"],
       "host": "staging-db.example.com",
-      "user": "readonly_user",
+      "user": "readwrite_user",
       "password": "${STAGING_DB_PASSWORD}",
       "database": "myapp",
       "ssl": true,

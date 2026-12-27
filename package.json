@@ -1,7 +1,7 @@
 {
   "name": "multi-db-mcp",
   "version": "1.0.0",
-  "description": "MCP server for read-only SQL across multiple databases; non-local databases must be read replicas.",
+  "description": "MCP server for SQL across multiple MySQL/Postgres databases, read-only unless each database allows more.",
   "type": "module",
   "bin": {
     "multi-db-mcp": "dist/index.js"

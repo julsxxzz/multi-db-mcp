@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { isLocalHost } from './safety.js';
+import { isLocalHost, OPERATIONS, type Operation } from './safety.js';
 
 const sslSchema = z.union([
   z.boolean(),
@@ -26,6 +26,8 @@ const databaseSchema = z.object({
    * Use it on entries that should never reach a primary (e.g. production).
    */
   requireReplica: z.boolean().optional(),
+  /** What Claude may do here. Reading is always allowed; everything else must be listed. */
+  operations: z.array(z.enum(OPERATIONS)).optional(),
   maxRows: z.number().int().positive().optional(),
   timeoutMs: z.number().int().positive().optional(),
 });
@@ -42,10 +44,11 @@ const configSchema = z.object({
 
 export type RawDatabaseConfig = z.infer<typeof databaseSchema>;
 
-export interface DatabaseConfig extends Omit<RawDatabaseConfig, 'ssl' | 'requireReplica' | 'maxRows' | 'timeoutMs'> {
+export interface DatabaseConfig extends Omit<RawDatabaseConfig, 'ssl' | 'requireReplica' | 'operations' | 'maxRows' | 'timeoutMs'> {
   name: string;
   isLocal: boolean;
   requireReplica: boolean;
+  operations: Operation[];
   maxRows: number;
   timeoutMs: number;
   ssl?: boolean | { rejectUnauthorized?: boolean; ca?: string };
@@ -86,6 +89,11 @@ function parseDatabase(
   configDir: string,
 ): DatabaseConfig {
   const parsed = databaseSchema.strict().parse(interpolate(raw));
+  const operations = OPERATIONS.filter((op) => op === 'read' || parsed.operations?.includes(op));
+  if (parsed.requireReplica && operations.length > 1) {
+    throw new Error('requireReplica cannot be combined with write operations: a replica is read-only');
+  }
+
   let ssl: DatabaseConfig['ssl'];
   if (typeof parsed.ssl === 'object') {
     ssl = {
@@ -101,6 +109,7 @@ function parseDatabase(
     name,
     isLocal: isLocalHost(parsed.host),
     requireReplica: parsed.requireReplica ?? false,
+    operations,
     maxRows: parsed.maxRows ?? defaults.maxRows,
     timeoutMs: parsed.timeoutMs ?? defaults.timeoutMs,
     ssl,
